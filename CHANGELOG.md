@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+Changes of this fork on top of `0.8.5`.
+
+### Fixed
+* postgres: decoding a `NUMERIC` keeps the scale the server sends.
+  * `BigDecimal` ([[#4533]]): `1.50::numeric(10, 2)` decodes as `1.50`, not `1.5000`, and `0.00` as `0.00`, not `0`.
+  * `rust_decimal::Decimal` ([[#4531]]): the scale stops at 28, the most the type can have. A larger one, as a
+    division returns it, gave an invalid value that panicked when it was written as text.
+  * `rust_decimal::Decimal`: a zero keeps its scale, decoded and encoded.
+
+[#4531]: https://github.com/transact-rs/sqlx/pull/4531
+[#4533]: https://github.com/transact-rs/sqlx/pull/4533
+
 ## 0.8.5 - 2025-04-14
 
 Hotfix release to address two new issues:
