@@ -46,17 +46,13 @@ impl TryFrom<&'_ PgNumeric> for Decimal {
             }
         };
 
-        if digits.is_empty() {
-            // Postgres returns an empty digit array for 0
-            return Ok(Decimal::ZERO);
-        }
-
         let scale = u32::try_from(scale)
             .map_err(|_| format!("invalid scale value for Pg NUMERIC: {scale}"))?;
 
         let mut value = Decimal::ZERO;
 
         // Sum over `digits`, multiply each by its weight and add it to `value`.
+        // Postgres returns an empty digit array for 0, which only takes its scale below.
         for &digit in digits {
             let mul = Decimal::from(10_000i16)
                 .checked_powi(weight as i64)
@@ -76,7 +72,14 @@ impl TryFrom<&'_ PgNumeric> for Decimal {
             PgNumericSign::Negative => value.set_sign_negative(true),
         }
 
-        value.rescale(scale);
+        // `rescale()` will raise the scale past 28 (the maximum scale of `Decimal`) if the
+        // mantissa has room, which produces an invalid `Decimal` (e.g. serializing it with
+        // `serde` panics). Postgres can return a scale greater than 28 (e.g. the result of
+        // a division), so clamp it.
+        //
+        // `Decimal::MAX_SCALE` is not used as it is not available in the minimum supported
+        // version of `rust_decimal`.
+        value.rescale(std::cmp::min(scale, 28));
 
         Ok(value)
     }
@@ -94,7 +97,13 @@ impl From<&'_ Decimal> for PgNumeric {
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     fn from(decimal: &Decimal) -> Self {
         if Decimal::is_zero(decimal) {
-            return PgNumeric::ZERO;
+            return PgNumeric::Number {
+                sign: PgNumericSign::Positive,
+                digits: vec![],
+                weight: 0,
+                // Cannot overflow: `Decimal` stores its scale in 8 bits
+                scale: decimal.scale() as i16,
+            };
         }
 
         assert!(
@@ -195,10 +204,16 @@ mod tests {
     #[test]
     fn zero() {
         let zero: Decimal = "0".parse().unwrap();
+        let expected_numeric = PgNumeric::Number {
+            sign: PgNumericSign::Positive,
+            scale: 0,
+            weight: 0,
+            digits: vec![],
+        };
 
-        assert_eq!(PgNumeric::from(&zero), PgNumeric::ZERO,);
+        assert_eq!(PgNumeric::from(&zero), expected_numeric);
 
-        assert_eq!(Decimal::try_from(&PgNumeric::ZERO).unwrap(), Decimal::ZERO);
+        assert_eq!(Decimal::try_from(&expected_numeric).unwrap(), Decimal::ZERO);
     }
 
     #[test]
@@ -489,5 +504,62 @@ mod tests {
         assert_eq!(actual_decimal, one_hundred);
         assert_eq!(actual_decimal.mantissa(), 10000);
         assert_eq!(actual_decimal.scale(), 2);
+    }
+
+    #[test]
+    fn scale_greater_than_max_scale() {
+        // -0.03586404 with scale 41, as Postgres returns it from e.g. a product of divisions
+        let numeric = PgNumeric::Number {
+            sign: PgNumericSign::Negative,
+            scale: 41,
+            weight: -1,
+            digits: vec![358, 6404],
+        };
+
+        let actual_decimal = Decimal::try_from(numeric).unwrap();
+        assert_eq!(actual_decimal, "-0.03586404".parse::<Decimal>().unwrap());
+        assert_eq!(actual_decimal.scale(), 28);
+        assert_eq!(
+            actual_decimal.to_string(),
+            "-0.0358640400000000000000000000"
+        );
+    }
+
+    #[test]
+    fn scale_greater_than_max_scale_smallest_digit() {
+        // 0.000000000000000000000000015 with scale 41; the last digit group
+        // still within the maximum scale of 28
+        let numeric = PgNumeric::Number {
+            sign: PgNumericSign::Positive,
+            scale: 41,
+            weight: -7,
+            digits: vec![150],
+        };
+
+        let actual_decimal = Decimal::try_from(numeric).unwrap();
+        assert_eq!(actual_decimal.scale(), 28);
+        assert_eq!(actual_decimal.to_string(), "0.0000000000000000000000000150");
+    }
+
+    #[test]
+    fn a_zero_keeps_its_scale() {
+        for (text, scale) in [
+            ("0", 0),
+            ("0.00", 2),
+            ("0.0000000000000000000000000000", 28),
+        ] {
+            let decimal: Decimal = text.parse().unwrap();
+            let expected_numeric = PgNumeric::Number {
+                sign: PgNumericSign::Positive,
+                scale,
+                weight: 0,
+                digits: vec![],
+            };
+            assert_eq!(PgNumeric::from(&decimal), expected_numeric);
+
+            // `Decimal` equality ignores the scale, so compare the string
+            let actual_decimal = Decimal::try_from(expected_numeric).unwrap();
+            assert_eq!(actual_decimal.to_string(), text);
+        }
     }
 }
